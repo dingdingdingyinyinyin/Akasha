@@ -3,13 +3,15 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { CreateSpaceDto } from '../dto/create-space.dto';
-import { PaginationOptions } from '@akasha/db/pagination/pagination-options';
+import { SpaceListOptions } from '@akasha/db/repos/space/types';
 import { SpaceRepo } from '@akasha/db/repos/space/space.repo';
 import { KyselyDB, KyselyTransaction } from '@akasha/db/types/kysely.types';
 import { Space, User } from '@akasha/db/types/entity.types';
+import { readSpaceKnowledgeIndexMode } from '@akasha/db/types/knowledge-index-mode.types';
 import { UpdateSpaceDto } from '../dto/update-space.dto';
 import { executeTx } from '@akasha/db/utils';
 import { InjectKysely } from 'nestjs-kysely';
@@ -24,6 +26,7 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { CursorPaginationResult } from '@akasha/db/pagination/cursor-pagination';
 import { ShareRepo } from '@akasha/db/repos/share/share.repo';
 import { WorkspaceRepo } from '@akasha/db/repos/workspace/workspace.repo';
+import { AnalyticsEventRepo } from '@akasha/db/repos/analytics/analytics-event.repo';
 import { LicenseCheckService } from '../../../integrations/environment/license-check.service';
 import { AuditEvent, AuditResource } from '../../../common/events/audit-events';
 import { diffAuditTrackedFields } from '../../../common/helpers';
@@ -31,9 +34,12 @@ import {
   AUDIT_SERVICE,
   IAuditService,
 } from '../../../integrations/audit/audit.service';
+import { ErrorCode, errorBody } from '../../../common/errors/error-codes';
 
 @Injectable()
 export class SpaceService {
+  private readonly logger = new Logger(SpaceService.name);
+
   constructor(
     private spaceRepo: SpaceRepo,
     private spaceMemberService: SpaceMemberService,
@@ -44,6 +50,7 @@ export class SpaceService {
     @InjectKysely() private readonly db: KyselyDB,
     @InjectQueue(QueueName.ATTACHMENT_QUEUE) private attachmentQueue: Queue,
     @Inject(AUDIT_SERVICE) private readonly auditService: IAuditService,
+    private readonly analyticsEventRepo: AnalyticsEventRepo,
   ) {}
 
   async createSpace(
@@ -104,7 +111,10 @@ export class SpaceService {
     );
     if (slugExists) {
       throw new BadRequestException(
-        'Space slug exists. Please use a unique space slug',
+        errorBody(
+          ErrorCode.SPACE_SLUG_TAKEN,
+          'Space slug exists. Please use a unique space slug',
+        ),
       );
     }
 
@@ -132,7 +142,10 @@ export class SpaceService {
 
       if (slugExists) {
         throw new BadRequestException(
-          'Space slug exists. Please use a unique space slug',
+          errorBody(
+            ErrorCode.SPACE_SLUG_TAKEN,
+            'Space slug exists. Please use a unique space slug',
+          ),
         );
       }
     }
@@ -153,7 +166,12 @@ export class SpaceService {
           workspace.plan,
         )
       ) {
-        throw new ForbiddenException('This feature requires a valid license');
+        throw new ForbiddenException(
+          errorBody(
+            ErrorCode.LICENSE_REQUIRED,
+            'This feature requires a valid license',
+          ),
+        );
       }
     }
 
@@ -201,6 +219,22 @@ export class SpaceService {
           workspaceId,
           'allowViewerComments',
           updateSpaceDto.allowViewerComments,
+          trx,
+        );
+      }
+
+      if (typeof updateSpaceDto.knowledgeIndexMode !== 'undefined') {
+        const prev = readSpaceKnowledgeIndexMode(settingsBefore);
+        if (prev !== updateSpaceDto.knowledgeIndexMode) {
+          before.knowledgeIndexMode = prev;
+          after.knowledgeIndexMode = updateSpaceDto.knowledgeIndexMode;
+        }
+
+        await this.spaceRepo.updateKnowledgeSettings(
+          updateSpaceDto.spaceId,
+          workspaceId,
+          'indexMode',
+          updateSpaceDto.knowledgeIndexMode,
           trx,
         );
       }
@@ -254,22 +288,49 @@ export class SpaceService {
 
   async getWorkspaceSpaces(
     workspaceId: string,
-    pagination: PaginationOptions,
+    pagination: SpaceListOptions,
+    allowedSpaceIds?: string[],
   ): Promise<CursorPaginationResult<Space>> {
-    return this.spaceRepo.getSpacesInWorkspace(workspaceId, pagination);
+    return this.spaceRepo.getSpacesInWorkspace(
+      workspaceId,
+      pagination,
+      allowedSpaceIds,
+    );
   }
 
-  async deleteSpace(spaceId: string, workspaceId: string): Promise<void> {
+  async deleteSpace(
+    spaceId: string,
+    workspaceId: string,
+    actorId?: string,
+  ): Promise<void> {
     const space = await this.spaceRepo.findById(spaceId, workspaceId);
     if (!space) {
       throw new NotFoundException('Space not found');
     }
     if (space.personalOwnerId) {
-      throw new BadRequestException('Personal spaces cannot be deleted');
+      throw new BadRequestException(
+        errorBody(
+          ErrorCode.PERSONAL_SPACE_PROTECTED,
+          'Personal spaces cannot be deleted',
+        ),
+      );
     }
 
     await this.spaceRepo.deleteSpace(spaceId, workspaceId);
     await this.attachmentQueue.add(QueueJob.DELETE_SPACE_ATTACHMENTS, space);
+
+    // Spaces are hard-deleted; this event lets analytics rebuild past counts.
+    await this.analyticsEventRepo
+      .insertSpaceDeleted({
+        workspaceId,
+        userId: actorId,
+        spaceId,
+        spaceCreatedAt: new Date(space.createdAt),
+        name: space.name,
+      })
+      .catch((error) =>
+        this.logger.warn(`Failed to record space_deleted event: ${error}`),
+      );
 
     this.auditService.log({
       event: AuditEvent.SPACE_DELETED,

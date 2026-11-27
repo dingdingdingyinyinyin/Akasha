@@ -97,5 +97,69 @@ describe('SpaceService personal spaces', () => {
       service.deleteSpace('personal-1', workspaceId),
     ).rejects.toThrow(BadRequestException);
   });
-});
 
+  it('records a space_deleted analytics event with the creation time', async () => {
+    const service = createService();
+    const createdAt = new Date('2026-01-02T03:04:05.000Z');
+    service.spaceRepo.findById.mockResolvedValue({
+      id: 'team-1',
+      name: 'Team',
+      personalOwnerId: null,
+      createdAt,
+    });
+    service.spaceRepo.deleteSpace = jest.fn().mockResolvedValue(undefined);
+    service.attachmentQueue = { add: jest.fn().mockResolvedValue(undefined) };
+    service.auditService = { log: jest.fn() };
+    service.analyticsEventRepo = {
+      insertSpaceDeleted: jest.fn().mockResolvedValue(undefined),
+    };
+
+    await service.deleteSpace('team-1', workspaceId, user.id);
+
+    expect(service.analyticsEventRepo.insertSpaceDeleted).toHaveBeenCalledWith(
+      {
+        workspaceId,
+        userId: user.id,
+        spaceId: 'team-1',
+        spaceCreatedAt: createdAt,
+        name: 'Team',
+      },
+    );
+  });
+
+  it('stores the Space-wide knowledge publish mode and audits the change', async () => {
+    const service = createService();
+    service.spaceRepo.findById.mockResolvedValue({
+      id: 'team-1',
+      settings: { knowledge: { indexMode: 'compiled' } },
+    });
+    service.spaceRepo.updateKnowledgeSettings = jest
+      .fn()
+      .mockResolvedValue(undefined);
+    service.spaceRepo.updateSpace = jest
+      .fn()
+      .mockResolvedValue({ id: 'team-1' });
+    service.auditService = { log: jest.fn() };
+
+    await service.updateSpace(
+      { spaceId: 'team-1', knowledgeIndexMode: 'original' },
+      workspaceId,
+    );
+
+    expect(service.spaceRepo.updateKnowledgeSettings).toHaveBeenCalledWith(
+      'team-1',
+      workspaceId,
+      'indexMode',
+      'original',
+      expect.anything(),
+    );
+    expect(service.auditService.log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        changes: {
+          before: { knowledgeIndexMode: 'compiled' },
+          after: { knowledgeIndexMode: 'original' },
+        },
+      }),
+    );
+  });
+});

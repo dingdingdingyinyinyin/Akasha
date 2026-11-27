@@ -67,6 +67,18 @@ export interface AiModelConfigs {
   updatedAt: Generated<Timestamp>;
 }
 
+export interface AnalyticsEvents {
+  createdAt: Generated<Timestamp>;
+  event: string;
+  id: Generated<string>;
+  metadata: Json | null;
+  pageId: string | null;
+  route: string | null;
+  spaceId: string | null;
+  userId: string | null;
+  workspaceId: string;
+}
+
 export interface ApiKeys {
   agentUserId: string | null;
   createdAt: Generated<Timestamp>;
@@ -294,15 +306,15 @@ export interface KnowledgeArtifactContributions {
 }
 
 export interface KnowledgeChunks {
+  embeddingDurationMs: Generated<number | null>;
+  embeddingTotalTokens: Generated<number | null>;
   chunkRole: Generated<string>;
-  claimId: string | null;
   compilerRunId: string | null;
   compileTaskId: string | null;
   contentHash: string;
   createdAt: Generated<Timestamp>;
   embedding: string | null;
   embeddingDimensions: number | null;
-  embeddingLegacy: Json | null;
   embeddingModel: string | null;
   embeddingProfile: string | null;
   endOffset: number | null;
@@ -312,6 +324,7 @@ export interface KnowledgeChunks {
   parentSectionId: string | null;
   retrievalChannel: Generated<string>;
   searchTsv: Generated<string | null>;
+  searchTsvZh: Generated<string | null>;
   spaceId: string;
   stableKey: string;
   staleAt: Timestamp | null;
@@ -334,32 +347,6 @@ export interface KnowledgeChunkAttachments {
 export interface KnowledgeChunkSources {
   attachmentId: string | null;
   chunkId: string;
-  contentHash: string;
-  provenanceKind: string;
-  quoteHash: string | null;
-  sourcePageId: string;
-  sourceRange: Json | null;
-  sourceVersion: string;
-  workspaceId: string;
-}
-
-export interface KnowledgeClaims {
-  compilerRunId: string | null;
-  compileTaskId: string | null;
-  confidence: number | null;
-  createdAt: Generated<Timestamp>;
-  id: Generated<string>;
-  knowledgePageId: string;
-  position: number;
-  spaceId: string;
-  staleAt: Timestamp | null;
-  text: string;
-  workspaceId: string;
-}
-
-export interface KnowledgeClaimSources {
-  attachmentId: string | null;
-  claimId: string;
   contentHash: string;
   provenanceKind: string;
   quoteHash: string | null;
@@ -401,31 +388,6 @@ export interface KnowledgeCompilationAttempts {
   startedAt: Timestamp | null;
   status: Generated<string>;
   updatedAt: Generated<Timestamp>;
-  workspaceId: string;
-}
-
-export interface KnowledgeGraphEdges {
-  compilerRunId: string | null;
-  compileTaskId: string | null;
-  createdAt: Generated<Timestamp>;
-  fromKnowledgePageId: string;
-  id: Generated<string>;
-  relation: string;
-  spaceId: string;
-  staleAt: Timestamp | null;
-  toKnowledgePageId: string;
-  workspaceId: string;
-}
-
-export interface KnowledgeGraphEdgeSources {
-  attachmentId: string | null;
-  contentHash: string;
-  graphEdgeId: string;
-  provenanceKind: string;
-  quoteHash: string | null;
-  sourcePageId: string;
-  sourceRange: Json | null;
-  sourceVersion: string;
   workspaceId: string;
 }
 
@@ -496,6 +458,15 @@ export interface KnowledgePageCompileSchedules {
   spaceId: string;
   trigger: string;
   updatedAt: Generated<Timestamp>;
+  workspaceId: string;
+}
+
+export interface KnowledgePageIndexSettings {
+  createdAt: Generated<Timestamp>;
+  indexMode: string;
+  sourcePageId: string;
+  updatedAt: Generated<Timestamp>;
+  updatedBy: string | null;
   workspaceId: string;
 }
 
@@ -581,6 +552,19 @@ export interface KnowledgeQueryAudit {
   queryHash: string;
   retrievalMode: string;
   userId: string | null;
+  workspaceId: string;
+}
+
+export interface KnowledgeEmbeddingRebuildBatches {
+  chunkCount: number;
+  createdAt: Generated<Timestamp>;
+  durationMs: number;
+  embeddingModel: string | null;
+  embeddingProfile: string | null;
+  failedCount: Generated<number>;
+  id: Generated<string>;
+  spaceId: string;
+  totalTokens: number | null;
   workspaceId: string;
 }
 
@@ -700,6 +684,7 @@ export interface KnowledgeSpaceCompileRunPages {
   id: Generated<string>;
   imageJobId: string | null;
   imageStatus: Generated<string>;
+  indexMode: Generated<string>;
   jobId: string | null;
   mergeAttemptCount: Generated<number>;
   mergedEffectiveKnowledgeHash: string | null;
@@ -767,6 +752,19 @@ export interface KnowledgeSpaceCompileRuns {
   trigger: string;
   updatedAt: Generated<Timestamp>;
   workerId: string | null;
+  workspaceId: string;
+}
+
+export interface KnowledgeSpaceDeferredCompiles {
+  createdAt: Generated<Timestamp>;
+  firstRequestedAt: Timestamp;
+  id: Generated<string>;
+  lastRequestedAt: Timestamp;
+  requestCount: Generated<number>;
+  requestedBy: string | null;
+  scanRemovedSources: Generated<boolean>;
+  spaceId: string;
+  updatedAt: Generated<Timestamp>;
   workspaceId: string;
 }
 
@@ -1017,7 +1015,14 @@ export interface Spaces {
   workspaceId: string;
 }
 
+export interface TemplateSpaces {
+  createdAt: Generated<Timestamp>;
+  spaceId: string;
+  templateId: string;
+}
+
 export interface Templates {
+  allSpaces: Generated<boolean>;
   collaboratorIds: string[] | null;
   content: Json | null;
   createdAt: Generated<Timestamp>;
@@ -1110,6 +1115,42 @@ export interface Watchers {
   workspaceId: string;
 }
 
+export interface WeeklyReportOutbox {
+  attempts: Generated<number>;
+  availableAt: Generated<Timestamp>;
+  createdAt: Generated<Timestamp>;
+  deliveredAt: Timestamp | null;
+  effect: string;
+  id: string;
+  pageId: string;
+  userId: string;
+  workspaceId: string;
+}
+
+export interface WeeklyReportRecords {
+  createdAt: Generated<Timestamp>;
+  id: string;
+  pageId: string;
+  parentPageId: string;
+  periodEnd: Timestamp;
+  periodStart: Timestamp;
+  spaceId: string;
+  templateFingerprint: string;
+  templateId: string;
+  timezone: string;
+  userId: string;
+  workspaceId: string;
+}
+
+export interface WeeklyReportSaveReceipts {
+  createdAt: Generated<Timestamp>;
+  parentCreated: Generated<boolean>;
+  reportRecordId: string;
+  saveId: string;
+  userId: string;
+  workspaceId: string;
+}
+
 export interface WorkspaceInvitations {
   createdAt: Generated<Timestamp>;
   email: string | null;
@@ -1153,6 +1194,7 @@ export interface DB {
   aiChatMessages: AiChatMessages;
   aiChats: AiChats;
   aiModelConfigs: AiModelConfigs;
+  analyticsEvents: AnalyticsEvents;
   apiKeys: ApiKeys;
   apiKeySpaces: ApiKeySpaces;
   attachments: Attachments;
@@ -1170,20 +1212,18 @@ export interface DB {
   knowledgeChunkAttachments: KnowledgeChunkAttachments;
   knowledgeChunks: KnowledgeChunks;
   knowledgeChunkSources: KnowledgeChunkSources;
-  knowledgeClaims: KnowledgeClaims;
-  knowledgeClaimSources: KnowledgeClaimSources;
   knowledgeCompilationAttempts: KnowledgeCompilationAttempts;
-  knowledgeGraphEdges: KnowledgeGraphEdges;
-  knowledgeGraphEdgeSources: KnowledgeGraphEdgeSources;
   knowledgeImageExtractions: KnowledgeImageExtractions;
   knowledgeLinks: KnowledgeLinks;
   knowledgeLinkSources: KnowledgeLinkSources;
   knowledgePageCompileSchedules: KnowledgePageCompileSchedules;
+  knowledgePageIndexSettings: KnowledgePageIndexSettings;
   knowledgePages: KnowledgePages;
   knowledgePageSources: KnowledgePageSources;
   knowledgeParentSections: KnowledgeParentSections;
   knowledgeParentSectionSources: KnowledgeParentSectionSources;
   knowledgeQuarantinedArtifacts: KnowledgeQuarantinedArtifacts;
+  knowledgeEmbeddingRebuildBatches: KnowledgeEmbeddingRebuildBatches;
   knowledgeQueryAudit: KnowledgeQueryAudit;
   knowledgeSourceAccessPolicy: KnowledgeSourceAccessPolicy;
   knowledgeSourceAccessPrincipals: KnowledgeSourceAccessPrincipals;
@@ -1194,6 +1234,7 @@ export interface DB {
   knowledgeSpaceCompileRunImages: KnowledgeSpaceCompileRunImages;
   knowledgeSpaceCompileRunPages: KnowledgeSpaceCompileRunPages;
   knowledgeSpaceCompileRuns: KnowledgeSpaceCompileRuns;
+  knowledgeSpaceDeferredCompiles: KnowledgeSpaceDeferredCompiles;
   legacyLinkMappings: LegacyLinkMappings;
   labels: Labels;
   notifications: Notifications;
@@ -1211,12 +1252,16 @@ export interface DB {
   shares: Shares;
   spaceMembers: SpaceMembers;
   spaces: Spaces;
+  templateSpaces: TemplateSpaces;
   templates: Templates;
   userMfa: UserMfa;
   users: Users;
   userSessions: UserSessions;
   userTokens: UserTokens;
   watchers: Watchers;
+  weeklyReportOutbox: WeeklyReportOutbox;
+  weeklyReportRecords: WeeklyReportRecords;
+  weeklyReportSaveReceipts: WeeklyReportSaveReceipts;
   workspaceInvitations: WorkspaceInvitations;
   workspaces: Workspaces;
 }

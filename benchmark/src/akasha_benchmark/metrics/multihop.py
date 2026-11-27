@@ -8,7 +8,6 @@ ORIGIN_GRAPH = "graph"
 
 
 def snippet_doc_ids(snippet: dict[str, Any], page_to_doc: dict[str, str]) -> set[str]:
-
     return {
         page_to_doc[window["sourcePageId"]]
         for window in snippet.get("sourceWindows") or []
@@ -17,12 +16,15 @@ def snippet_doc_ids(snippet: dict[str, Any], page_to_doc: dict[str, str]) -> set
 
 
 def is_graph(snippet: dict[str, Any]) -> bool:
-    """检索路径看 origin；reasons 只表达匹配方式。"""
     return snippet.get("origin") == ORIGIN_GRAPH
 
 
 def knowledge_page_of(snippet: dict[str, Any]) -> str:
     return str(snippet.get("knowledgePageId") or snippet.get("id") or "")
+
+
+def chunk_of(snippet: dict[str, Any]) -> str:
+    return str(snippet.get("id") or snippet.get("knowledgePageId") or "")
 
 
 def evaluate_sample(
@@ -40,7 +42,7 @@ def evaluate_sample(
     for snippet in snippets:
         docs = snippet_doc_ids(snippet, page_to_doc)
         hits = docs & gold_set
-        pairs = {(knowledge_page_of(snippet), doc) for doc in hits}
+        pairs = {(chunk_of(snippet), doc) for doc in hits}
         origin = str(snippet.get("origin") or "unknown")
         origin_counts[origin] += 1
         origin_docs.setdefault(origin, set()).update(docs)

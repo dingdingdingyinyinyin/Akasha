@@ -7,6 +7,7 @@ import {
 import { PaginationOptions } from '@akasha/db/pagination/pagination-options';
 import { KyselyDB, KyselyTransaction } from '@akasha/db/types/kysely.types';
 import { SpaceMemberRepo } from '@akasha/db/repos/space/space-member.repo';
+import { SpaceListOptions } from '@akasha/db/repos/space/types';
 import { GroupUserRepo } from '@akasha/db/repos/group/group-user.repo';
 import { AddSpaceMembersDto } from '../dto/add-space-members.dto';
 import { InjectKysely } from 'nestjs-kysely';
@@ -25,6 +26,7 @@ import {
   IAuditService,
 } from '../../../integrations/audit/audit.service';
 import { UserType } from '../../../common/auth/user-type';
+import { ErrorCode, errorBody } from '../../../common/errors/error-codes';
 
 @Injectable()
 export class SpaceMemberService {
@@ -237,7 +239,10 @@ export class SpaceMemberService {
     }
     if (dto.userId && space.personalOwnerId === dto.userId) {
       throw new BadRequestException(
-        'The personal space owner cannot be removed',
+        errorBody(
+          ErrorCode.PERSONAL_SPACE_PROTECTED,
+          'The personal space owner cannot be removed',
+        ),
       );
     }
     if (dto.userId) {
@@ -335,7 +340,10 @@ export class SpaceMemberService {
       dto.role !== SpaceRole.ADMIN
     ) {
       throw new BadRequestException(
-        'The personal space owner must remain an admin',
+        errorBody(
+          ErrorCode.PERSONAL_SPACE_PROTECTED,
+          'The personal space owner must remain an admin',
+        ),
       );
     }
     if (dto.userId) {
@@ -408,7 +416,10 @@ export class SpaceMemberService {
     );
     if (spaceOwnerCount === 1) {
       throw new BadRequestException(
-        'There must be at least one space admin with full access',
+        errorBody(
+          ErrorCode.SPACE_LAST_ADMIN,
+          'There must be at least one space admin with full access',
+        ),
       );
     }
   }
@@ -430,8 +441,13 @@ export class SpaceMemberService {
 
   async getUserSpaces(
     userId: string,
-    pagination: PaginationOptions,
+    pagination: SpaceListOptions,
+    allowedSpaceIds?: string[],
   ): Promise<CursorPaginationResult<Space>> {
-    return this.spaceMemberRepo.getUserSpaces(userId, pagination);
+    return this.spaceMemberRepo.getUserSpaces(
+      userId,
+      pagination,
+      allowedSpaceIds,
+    );
   }
 }

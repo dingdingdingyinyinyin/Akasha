@@ -7,18 +7,12 @@ import {
   InsertableKnowledgePageSource,
   InsertableKnowledgeParentSection,
   InsertableKnowledgeParentSectionSource,
-  InsertableKnowledgeClaim,
-  InsertableKnowledgeClaimSource,
   InsertableKnowledgeChunk,
   InsertableKnowledgeChunkSource,
   InsertableKnowledgeChunkAttachment,
   InsertableKnowledgeLink,
   InsertableKnowledgeLinkSource,
-  InsertableKnowledgeGraphEdge,
-  InsertableKnowledgeGraphEdgeSource,
   KnowledgeChunk,
-  KnowledgeGraphEdge,
-  KnowledgeGraphEdgeSource,
   KnowledgeLink,
   KnowledgeLinkSource,
   KnowledgePage,
@@ -27,7 +21,7 @@ import {
   KnowledgeParentSectionSource,
 } from '@akasha/db/types/entity.types';
 import { sql } from 'kysely';
-import { toSql as vectorToSql } from 'pgvector';
+import { fromSql as vectorFromSql, toSql as vectorToSql } from 'pgvector';
 
 type SourcePageRow = { sourcePageId: string };
 type ChunkSourcePageRow = { chunkId: string; sourcePageId: string };
@@ -46,15 +40,11 @@ export type UpsertCompiledArtifactInput = {
   pageSources?: InsertableKnowledgePageSource[];
   parentSections?: InsertableKnowledgeParentSection[];
   parentSectionSources?: InsertableKnowledgeParentSectionSource[];
-  claims?: InsertableKnowledgeClaim[];
-  claimSources?: InsertableKnowledgeClaimSource[];
   chunks?: InsertableKnowledgeChunk[];
   chunkSources?: InsertableKnowledgeChunkSource[];
   chunkAttachments?: InsertableKnowledgeChunkAttachment[];
   links?: InsertableKnowledgeLink[];
   linkSources?: InsertableKnowledgeLinkSource[];
-  graphEdges?: InsertableKnowledgeGraphEdge[];
-  graphEdgeSources?: InsertableKnowledgeGraphEdgeSource[];
 };
 export type KnowledgeGraphCandidates = {
   pages: KnowledgePage[];
@@ -63,14 +53,12 @@ export type KnowledgeGraphCandidates = {
   parentSectionSources: KnowledgeParentSectionSource[];
   links: KnowledgeLink[];
   linkSources: KnowledgeLinkSource[];
-  graphEdges: KnowledgeGraphEdge[];
-  graphEdgeSources: KnowledgeGraphEdgeSource[];
 };
 export type KnowledgeRetrievalSignal =
   | 'semantic'
   | 'lexical'
   | 'exact-title'
-  | 'graph-neighbor';
+  | 'graph';
 export type KnowledgeChunkCandidate = {
   chunk: KnowledgeChunk;
   page: KnowledgePage;
@@ -102,13 +90,28 @@ export type KnowledgeChunkSourceRef = {
   quoteHash: string | null;
 };
 
+export type KnowledgeGraphEdgeType = 'link' | 'shared-source';
+
+export const KNOWLEDGE_GRAPH_EDGE_TYPE_WEIGHT: Record<
+  KnowledgeGraphEdgeType,
+  number
+> = {
+  link: 0.7,
+  'shared-source': 0.2,
+};
+
 export type KnowledgeGraphTraversalEdge = {
   id: string;
   fromKnowledgePageId: string;
   toKnowledgePageId: string;
-  type: 'link' | 'semantic';
+  type: KnowledgeGraphEdgeType;
   weight: number;
   sourcePageIds: string[];
+};
+
+export type KnowledgeGraphTraversalSeed = {
+  knowledgePageId: string;
+  weight: number;
 };
 
 export type CompilerCatalogCandidateRow = {
@@ -280,7 +283,7 @@ export class KnowledgeCapsuleRepo {
           WHERE chunk.workspace_id = ${input.workspaceId}::uuid
             AND chunk.space_id = ${input.spaceId}::uuid
             AND chunk.stale_at IS NULL
-            AND chunk.search_tsv @@ plainto_tsquery('simple', signal.value)
+            AND chunk.search_tsv_zh @@ knowledge_zh_tsquery(signal.value, true)
             AND page.stale_at IS NULL
             AND page.canonical_key IS NOT NULL
             AND page.page_type IN ('source_summary', 'concept', 'entity', 'comparison')
@@ -354,13 +357,11 @@ export class KnowledgeCapsuleRepo {
     return trx ? resolve(trx) : executeTx(this.db, resolve);
   }
 
-  async upsertCompiledArtifact(
-    input: UpsertCompiledArtifactInput,
-    trx?: KyselyTransaction,
-  ): Promise<KnowledgePage> {
-    const [page] = await this.upsertCompiledArtifacts([input], trx);
-
-    return page;
+  async resolveCanonicalReferences(input: {
+    workspaceId: string;
+    spaceId: string;
+  }): Promise<{ resolvedLinkCount: number }> {
+    return this.resolveCanonicalLinks(input);
   }
 
   async upsertCompiledArtifacts(
@@ -397,16 +398,6 @@ export class KnowledgeCapsuleRepo {
     );
     await this.insertArtifactChildren(
       db,
-      inputs.flatMap((input) => input.claims ?? []),
-      'knowledgeClaims',
-    );
-    await this.insertArtifactChildren(
-      db,
-      inputs.flatMap((input) => input.claimSources ?? []),
-      'knowledgeClaimSources',
-    );
-    await this.insertArtifactChildren(
-      db,
       inputs.flatMap((input) => input.chunks ?? []),
       'knowledgeChunks',
     );
@@ -429,16 +420,6 @@ export class KnowledgeCapsuleRepo {
       db,
       inputs.flatMap((input) => input.linkSources ?? []),
       'knowledgeLinkSources',
-    );
-    await this.insertArtifactChildren(
-      db,
-      inputs.flatMap((input) => input.graphEdges ?? []),
-      'knowledgeGraphEdges',
-    );
-    await this.insertArtifactChildren(
-      db,
-      inputs.flatMap((input) => input.graphEdgeSources ?? []),
-      'knowledgeGraphEdgeSources',
     );
 
     return pages;
@@ -464,7 +445,6 @@ export class KnowledgeCapsuleRepo {
           pageType: input.page.pageType ?? null,
           canonicalKey: input.page.canonicalKey ?? null,
           body: input.page.body,
-          summary: input.page.summary ?? null,
           compiledAt: input.page.compiledAt,
           compilerVersion: input.page.compilerVersion,
           compilerRunId: input.page.compilerRunId ?? null,
@@ -484,15 +464,11 @@ export class KnowledgeCapsuleRepo {
       | 'knowledgePageSources'
       | 'knowledgeParentSections'
       | 'knowledgeParentSectionSources'
-      | 'knowledgeClaims'
-      | 'knowledgeClaimSources'
       | 'knowledgeChunks'
       | 'knowledgeChunkSources'
       | 'knowledgeChunkAttachments'
       | 'knowledgeLinks'
-      | 'knowledgeLinkSources'
-      | 'knowledgeGraphEdges'
-      | 'knowledgeGraphEdgeSources',
+      | 'knowledgeLinkSources',
   ): Promise<void> {
     if (rows.length === 0) return;
 
@@ -542,10 +518,8 @@ export class KnowledgeCapsuleRepo {
         .execute(),
       ...(
         [
-          ['knowledgeClaims', 'knowledgePageId'],
           ['knowledgeChunks', 'knowledgePageId'],
           ['knowledgeLinks', 'fromKnowledgePageId'],
-          ['knowledgeGraphEdges', 'fromKnowledgePageId'],
         ] as const
       ).map(([table, ownerColumn]) =>
         db
@@ -558,57 +532,6 @@ export class KnowledgeCapsuleRepo {
     ]);
   }
 
-  async findPageCandidates(
-    input: {
-      workspaceId: string;
-      spaceIds: string[];
-      query: string;
-      limit: number;
-    },
-    trx?: KyselyTransaction,
-  ): Promise<KnowledgePage[]> {
-    if (input.spaceIds.length === 0) return [];
-
-    const normalizedQuery = `%${input.query.trim()}%`;
-
-    return dbOrTx(this.db, trx)
-      .selectFrom('knowledgePages')
-      .selectAll()
-      .where('workspaceId', '=', input.workspaceId)
-      .where('spaceId', 'in', input.spaceIds)
-      .where('staleAt', 'is', null)
-      .where((eb) =>
-        eb(sql`title`, 'ilike', normalizedQuery).or(
-          sql`body`,
-          'ilike',
-          normalizedQuery,
-        ),
-      )
-      .limit(input.limit)
-      .execute();
-  }
-
-  async findEmbeddedChunkCandidates(
-    input: {
-      workspaceId: string;
-      spaceIds: string[];
-      limit: number;
-    },
-    trx?: KyselyTransaction,
-  ): Promise<KnowledgeChunk[]> {
-    if (input.spaceIds.length === 0) return [];
-
-    return dbOrTx(this.db, trx)
-      .selectFrom('knowledgeChunks')
-      .selectAll()
-      .where('workspaceId', '=', input.workspaceId)
-      .where('spaceId', 'in', input.spaceIds)
-      .where('staleAt', 'is', null)
-      .where('embedding', 'is not', null)
-      .limit(input.limit)
-      .execute();
-  }
-
   async findDenseChunkCandidates(
     input: AuthorizedCandidateInput & {
       embedding: {
@@ -618,12 +541,15 @@ export class KnowledgeCapsuleRepo {
         dimensions: number;
       };
       limit: number;
+      knowledgePageIds?: string[];
     },
     trx?: KyselyTransaction,
   ): Promise<KnowledgeChunkCandidate[]> {
     if (!hasCandidateScope(input) || input.embedding.vector.length === 0) {
       return [];
     }
+    if (input.knowledgePageIds && input.knowledgePageIds.length === 0)
+      return [];
     if (
       !Number.isInteger(input.embedding.dimensions) ||
       input.embedding.dimensions <= 0 ||
@@ -662,6 +588,13 @@ export class KnowledgeCapsuleRepo {
           input.retrievalChannel,
         );
       }
+      if (input.knowledgePageIds) {
+        query = query.where(
+          'knowledgeChunks.knowledgePageId',
+          'in',
+          input.knowledgePageIds,
+        );
+      }
       const rows = await this.applyAuthorizedChunkScope(query, input)
         .orderBy(distance, 'asc')
         .limit(input.limit)
@@ -693,26 +626,64 @@ export class KnowledgeCapsuleRepo {
   }
 
   async findLexicalChunkCandidates(
-    input: AuthorizedCandidateInput & { query: string; limit: number },
+    input: AuthorizedCandidateInput & {
+      query: string;
+      limit: number;
+      knowledgePageIds?: string[];
+    },
     trx?: KyselyTransaction,
   ): Promise<KnowledgeChunkCandidate[]> {
     if (!hasCandidateScope(input) || input.query.trim().length === 0) return [];
+    if (input.knowledgePageIds && input.knowledgePageIds.length === 0)
+      return [];
 
     const db = dbOrTx(this.db, trx);
-    const tsQuery = sql`websearch_to_tsquery('simple', ${input.query.trim()})`;
-    const rank = sql<number>`ts_rank_cd(knowledge_chunks.search_tsv, ${tsQuery})`;
+    // jieba-segmented FTS (see migration 20261015T100000): `simple` does not
+    // split Han text, so Chinese queries used to match almost nothing.
+    const terms = await this.classifyLexicalQueryTerms(input, trx);
+    const rareTerms = terms.filter((term) => !term.common);
+    // A lexical hit bypasses the semantic-distance gate, so only rare terms
+    // may make a chunk relevant (ES common-terms query): a query left with
+    // only common words (请问配置在哪里 -> 配置) is handed to dense recall.
+    if (rareTerms.length === 0) return [];
+
+    // Terms are passed as tsquery literals, not re-segmented per row; a
+    // per-row function call is re-evaluated on every recheck (≈15x slower).
+    const rareQuery = rareTerms.map((term) => term.term).join(' | ');
+    const allQuery = terms.map((term) => term.term).join(' | ');
+    const rareTermArray = sql`${rareTerms.map((term) => term.term)}::tsquery[]`;
+    // Minimum-should-match over rare terms; coverage ranks first, and
+    // ts_rank_cd over all terms (common ones included) breaks ties.
+    const coverage = sql<number>`(
+      SELECT count(*)::int
+      FROM unnest(${rareTermArray}) AS term
+      WHERE knowledge_chunks.search_tsv_zh @@ term
+    )`;
+    const rank = sql<number>`(${coverage} + ts_rank_cd(knowledge_chunks.search_tsv_zh, ${allQuery}::tsquery, 32))`;
     let query = db
       .selectFrom('knowledgeChunks')
       .select(['knowledgeChunks.id as chunkId', rank.as('score')])
       .where('knowledgeChunks.workspaceId', '=', input.workspaceId)
       .where('knowledgeChunks.spaceId', 'in', input.spaceIds)
       .where('knowledgeChunks.staleAt', 'is', null)
-      .where(sql<boolean>`knowledge_chunks.search_tsv @@ ${tsQuery}`);
+      .where(
+        sql<boolean>`knowledge_chunks.search_tsv_zh @@ ${rareQuery}::tsquery`,
+      )
+      .where(
+        sql<boolean>`${coverage} >= ${minimumShouldMatch(rareTerms.length)}`,
+      );
     if (input.retrievalChannel) {
       query = query.where(
         'knowledgeChunks.retrievalChannel',
         '=',
         input.retrievalChannel,
+      );
+    }
+    if (input.knowledgePageIds) {
+      query = query.where(
+        'knowledgeChunks.knowledgePageId',
+        'in',
+        input.knowledgePageIds,
       );
     }
     const rows = await this.applyAuthorizedChunkScope(query, input)
@@ -726,6 +697,65 @@ export class KnowledgeCapsuleRepo {
       input,
       trx,
     );
+  }
+
+  // Segments the query (knowledge_zh_query_terms) and measures each term's
+  // document frequency within the candidate scope. Document frequency ignores
+  // ACLs: it is a corpus statistic, not a visibility decision. Counts stop at
+  // the threshold, so a very common term costs at most `threshold` index hits.
+  private async classifyLexicalQueryTerms(
+    input: AuthorizedCandidateInput & {
+      query: string;
+      knowledgePageIds?: string[];
+    },
+    trx?: KyselyTransaction,
+  ): Promise<{ term: string; documentFrequency: number; common: boolean }[]> {
+    const scope = sql.join(
+      [
+        sql`chunk.workspace_id = ${input.workspaceId}::uuid`,
+        sql`chunk.space_id = ANY(${input.spaceIds}::uuid[])`,
+        sql`chunk.stale_at IS NULL`,
+        ...(input.retrievalChannel
+          ? [sql`chunk.retrieval_channel = ${input.retrievalChannel}`]
+          : []),
+        ...(input.knowledgePageIds
+          ? [
+              sql`chunk.knowledge_page_id = ANY(${input.knowledgePageIds}::uuid[])`,
+            ]
+          : []),
+      ],
+      sql` AND `,
+    );
+    const result = await sql<{
+      term: string;
+      documentFrequency: number;
+      threshold: number;
+    }>`
+      WITH scope_size AS (
+        SELECT count(*)::int AS total FROM knowledge_chunks chunk WHERE ${scope}
+      ), settings AS (
+        SELECT greatest(
+          ${LEXICAL_COMMON_TERM_MIN_DOCUMENTS}::int,
+          ceil(total * ${LEXICAL_COMMON_TERM_RATIO}::float8)::int
+        ) AS threshold
+        FROM scope_size
+      )
+      SELECT term::text AS term, frequency.n AS document_frequency, settings.threshold
+      FROM settings,
+           unnest(knowledge_zh_query_terms(${input.query.trim()})) AS term,
+           LATERAL (
+             SELECT count(*)::int AS n FROM (
+               SELECT 1 FROM knowledge_chunks chunk
+               WHERE ${scope} AND chunk.search_tsv_zh @@ term
+               LIMIT settings.threshold + 1
+             ) hits
+           ) frequency
+    `.execute(dbOrTx(this.db, trx));
+    return result.rows.map((row) => ({
+      term: row.term,
+      documentFrequency: Number(row.documentFrequency),
+      common: Number(row.documentFrequency) > Number(row.threshold),
+    }));
   }
 
   async findExactTitleChunkCandidates(
@@ -776,303 +806,235 @@ export class KnowledgeCapsuleRepo {
     );
   }
 
-  async findGraphChunkCandidates(
-    input: AuthorizedCandidateInput & {
+  async findGraphFrontierSourceIds(
+    input: {
+      workspaceId: string;
+      spaceIds: string[];
       knowledgePageIds: string[];
-      limit: number;
     },
     trx?: KyselyTransaction,
-  ): Promise<KnowledgeChunkCandidate[]> {
-    if (
-      !hasCandidateScope(input) ||
-      input.knowledgePageIds.length === 0 ||
-      input.limit <= 0
-    ) {
+  ): Promise<string[]> {
+    if (input.spaceIds.length === 0 || input.knowledgePageIds.length === 0) {
       return [];
     }
 
     const db = dbOrTx(this.db, trx);
-    const channelPriority = sql<number>`CASE
-      WHEN knowledge_chunks.retrieval_channel = 'evidence' THEN 0
-      ELSE 1
-    END`;
-    let query = db
-      .selectFrom('knowledgeChunks')
-      .distinctOn('knowledgeChunks.knowledgePageId')
-      .select(['knowledgeChunks.id as chunkId', sql<number>`1`.as('score')])
-      .where('knowledgeChunks.workspaceId', '=', input.workspaceId)
-      .where('knowledgeChunks.spaceId', 'in', input.spaceIds)
-      .where('knowledgeChunks.knowledgePageId', 'in', input.knowledgePageIds)
-      .where('knowledgeChunks.staleAt', 'is', null);
-    if (input.retrievalChannel) {
-      query = query.where(
-        'knowledgeChunks.retrievalChannel',
-        '=',
-        input.retrievalChannel,
-      );
-    }
-    const rows = await this.applyAuthorizedChunkScope(query, input)
-      .orderBy('knowledgeChunks.knowledgePageId')
-      .orderBy(channelPriority)
-      .orderBy('chunkId')
-      .limit(input.limit)
+    const frontier = input.knowledgePageIds;
+    const spaceIds = input.spaceIds;
+    const rows = await db
+      .selectFrom('knowledgeLinkSources')
+      .select('sourcePageId')
+      .where('workspaceId', '=', input.workspaceId)
+      .where('linkId', 'in', (inner) =>
+        inner
+          .selectFrom('knowledgeLinks')
+          .select('id')
+          .where('workspaceId', '=', input.workspaceId)
+          .where('spaceId', 'in', spaceIds)
+          .where('staleAt', 'is', null)
+          .where((link) =>
+            link.or([
+              link('fromKnowledgePageId', 'in', frontier),
+              link('toKnowledgePageId', 'in', frontier),
+            ]),
+          ),
+      )
+      .union((eb) =>
+        eb
+          .selectFrom('knowledgePageSources')
+          .select('sourcePageId')
+          .where('workspaceId', '=', input.workspaceId)
+          .where('knowledgePageId', 'in', frontier),
+      )
       .execute();
 
-    return this.hydrateRankedChunkCandidates(
-      rows as RankedChunkId[],
-      'graph-neighbor',
-      input,
-      trx,
-    );
+    return unique(rows.map((row) => row.sourcePageId));
   }
 
   async findGraphTraversalEdges(
     input: {
       workspaceId: string;
       spaceIds: string[];
-      knowledgePageIds: string[];
+      seeds: KnowledgeGraphTraversalSeed[];
+      readableSourcePageIds: string[];
       limit: number;
     },
     trx?: KyselyTransaction,
   ): Promise<KnowledgeGraphTraversalEdge[]> {
     if (
       input.spaceIds.length === 0 ||
-      input.knowledgePageIds.length === 0 ||
+      input.seeds.length === 0 ||
       input.limit <= 0
     ) {
       return [];
     }
+    if (input.readableSourcePageIds.length === 0) return [];
 
     const db = dbOrTx(this.db, trx);
-    const [links, graphEdges, sharedSourceEdges] = await Promise.all([
-      db
-        .selectFrom('knowledgeLinks')
-        .innerJoin(
-          'knowledgePages as traversalLinkFromPage',
-          'traversalLinkFromPage.id',
-          'knowledgeLinks.fromKnowledgePageId',
-        )
-        .innerJoin(
-          'knowledgePages as traversalLinkToPage',
-          'traversalLinkToPage.id',
-          'knowledgeLinks.toKnowledgePageId',
-        )
-        .select([
-          'knowledgeLinks.id',
-          'knowledgeLinks.fromKnowledgePageId',
-          'knowledgeLinks.toKnowledgePageId',
-        ])
-        .where('knowledgeLinks.workspaceId', '=', input.workspaceId)
-        .where('knowledgeLinks.spaceId', 'in', input.spaceIds)
-        .where('knowledgeLinks.linkType', '!=', 'catalog_entry')
-        .where('knowledgeLinks.toKnowledgePageId', 'is not', null)
-        .where('knowledgeLinks.isDangling', '=', false)
-        .where('knowledgeLinks.staleAt', 'is', null)
-        .where('traversalLinkFromPage.staleAt', 'is', null)
-        .where('traversalLinkToPage.staleAt', 'is', null)
-        .where('traversalLinkFromPage.spaceId', 'in', input.spaceIds)
-        .where('traversalLinkToPage.spaceId', 'in', input.spaceIds)
-        .where((expression) =>
-          expression.or([
-            expression(
-              'knowledgeLinks.fromKnowledgePageId',
-              'in',
-              input.knowledgePageIds,
-            ),
-            expression(
-              'knowledgeLinks.toKnowledgePageId',
-              'in',
-              input.knowledgePageIds,
-            ),
-          ]),
-        )
-        .limit(input.limit)
-        .execute(),
-      db
-        .selectFrom('knowledgeGraphEdges')
-        .innerJoin(
-          'knowledgePages as traversalEdgeFromPage',
-          'traversalEdgeFromPage.id',
-          'knowledgeGraphEdges.fromKnowledgePageId',
-        )
-        .innerJoin(
-          'knowledgePages as traversalEdgeToPage',
-          'traversalEdgeToPage.id',
-          'knowledgeGraphEdges.toKnowledgePageId',
-        )
-        .select([
-          'knowledgeGraphEdges.id',
-          'knowledgeGraphEdges.fromKnowledgePageId',
-          'knowledgeGraphEdges.toKnowledgePageId',
-        ])
-        .where('knowledgeGraphEdges.workspaceId', '=', input.workspaceId)
-        .where('knowledgeGraphEdges.spaceId', 'in', input.spaceIds)
-        .where('knowledgeGraphEdges.relation', '!=', 'catalog_entry')
-        .where('knowledgeGraphEdges.staleAt', 'is', null)
-        .where('traversalEdgeFromPage.staleAt', 'is', null)
-        .where('traversalEdgeToPage.staleAt', 'is', null)
-        .where('traversalEdgeFromPage.spaceId', 'in', input.spaceIds)
-        .where('traversalEdgeToPage.spaceId', 'in', input.spaceIds)
-        .where((expression) =>
-          expression.or([
-            expression(
-              'knowledgeGraphEdges.fromKnowledgePageId',
-              'in',
-              input.knowledgePageIds,
-            ),
-            expression(
-              'knowledgeGraphEdges.toKnowledgePageId',
-              'in',
-              input.knowledgePageIds,
-            ),
-          ]),
-        )
-        .limit(input.limit)
-        .execute(),
-      db
-        .selectFrom('knowledgePageSources as traversalSeedSource')
-        .innerJoin('knowledgePageSources as traversalNeighborSource', (join) =>
-          join
-            .onRef(
-              'traversalNeighborSource.workspaceId',
-              '=',
-              'traversalSeedSource.workspaceId',
-            )
-            .onRef(
-              'traversalNeighborSource.sourcePageId',
-              '=',
-              'traversalSeedSource.sourcePageId',
-            )
-            .onRef(
-              'traversalNeighborSource.knowledgePageId',
-              '!=',
-              'traversalSeedSource.knowledgePageId',
-            ),
-        )
-        .innerJoin(
-          'knowledgePages as traversalDerivedFromPage',
-          'traversalDerivedFromPage.id',
-          'traversalSeedSource.knowledgePageId',
-        )
-        .innerJoin(
-          'knowledgePages as traversalDerivedToPage',
-          'traversalDerivedToPage.id',
-          'traversalNeighborSource.knowledgePageId',
-        )
-        .select([
-          'traversalSeedSource.knowledgePageId as fromKnowledgePageId',
-          'traversalNeighborSource.knowledgePageId as toKnowledgePageId',
-          'traversalSeedSource.sourcePageId',
-        ])
-        .where('traversalSeedSource.workspaceId', '=', input.workspaceId)
-        .where(
-          'traversalSeedSource.knowledgePageId',
-          'in',
-          input.knowledgePageIds,
-        )
-        .where('traversalDerivedFromPage.staleAt', 'is', null)
-        .where('traversalDerivedToPage.staleAt', 'is', null)
-        .where('traversalDerivedFromPage.spaceId', 'in', input.spaceIds)
-        .where('traversalDerivedToPage.spaceId', 'in', input.spaceIds)
-        .limit(input.limit)
-        .execute(),
-    ]);
-    const linkIds = links.map((link) => link.id);
-    const graphEdgeIds = graphEdges.map((edge) => edge.id);
-    const [linkSources, graphEdgeSources] = await Promise.all([
-      linkIds.length === 0
-        ? []
-        : db
-            .selectFrom('knowledgeLinkSources')
-            .select(['linkId', 'sourcePageId'])
-            .where('workspaceId', '=', input.workspaceId)
-            .where('linkId', 'in', linkIds)
-            .execute(),
-      graphEdgeIds.length === 0
-        ? []
-        : db
-            .selectFrom('knowledgeGraphEdgeSources')
-            .select(['graphEdgeId', 'sourcePageId'])
-            .where('workspaceId', '=', input.workspaceId)
-            .where('graphEdgeId', 'in', graphEdgeIds)
-            .execute(),
-    ]);
-    const linkSourcesById = groupBy(linkSources, (source) => source.linkId);
-    const graphSourcesById = groupBy(
-      graphEdgeSources,
-      (source) => source.graphEdgeId,
-    );
+    const seedIds = input.seeds.map((seed) => seed.knowledgePageId);
+    const seedWeights = input.seeds.map((seed) => seed.weight);
+    const readableSources = input.readableSourcePageIds;
+    const spaceIds = input.spaceIds;
+    const sharedSourceCap = Math.max(1, Math.floor(input.limit / 4));
+    const reservePerType = Math.max(1, Math.floor(input.limit / 4));
+    const weightOf = KNOWLEDGE_GRAPH_EDGE_TYPE_WEIGHT;
 
-    const sharedSourcesByPair = new Map<string, string[]>();
-    for (const edge of sharedSourceEdges) {
-      const [from, to] = orderedPair(
-        edge.fromKnowledgePageId,
-        edge.toKnowledgePageId,
-      );
-      const key = pairKey(from, to);
-      sharedSourcesByPair.set(
-        key,
-        unique([...(sharedSourcesByPair.get(key) ?? []), edge.sourcePageId]),
-      );
-    }
-
-    return [
-      ...links.flatMap((link) => {
-        if (!link.toKnowledgePageId) return [];
-        const sourcePageIds = unique(
-          (linkSourcesById.get(link.id) ?? []).map(
-            (source) => source.sourcePageId,
-          ),
-        );
-        return sourcePageIds.length === 0
-          ? []
-          : [
-              {
-                id: link.id,
-                fromKnowledgePageId: link.fromKnowledgePageId,
-                toKnowledgePageId: link.toKnowledgePageId,
-                type: 'link' as const,
-                weight: 3,
-                sourcePageIds,
-              },
-            ];
-      }),
-      ...graphEdges.flatMap((edge) => {
-        const sourcePageIds = unique(
-          (graphSourcesById.get(edge.id) ?? []).map(
-            (source) => source.sourcePageId,
-          ),
-        );
-        return sourcePageIds.length === 0
-          ? []
-          : [
-              {
-                id: edge.id,
-                fromKnowledgePageId: edge.fromKnowledgePageId,
-                toKnowledgePageId: edge.toKnowledgePageId,
-                type: 'semantic' as const,
-                weight: 2,
-                sourcePageIds,
-              },
-            ];
-      }),
-      ...[...sharedSourcesByPair].map(([key, sourcePageIds]) => {
-        const [fromKnowledgePageId, toKnowledgePageId] = splitPairKey(key);
-        return {
-          id: `derived-shared:${fromKnowledgePageId}:${toKnowledgePageId}`,
-          fromKnowledgePageId,
-          toKnowledgePageId,
-          type: 'semantic' as const,
-          weight: 4,
-          sourcePageIds,
-        };
-      }),
-    ]
-      .sort(
-        (left, right) =>
-          right.weight - left.weight || left.id.localeCompare(right.id),
+    const rows = await sql<{
+      id: string;
+      fromKnowledgePageId: string;
+      toKnowledgePageId: string;
+      type: KnowledgeGraphEdgeType;
+      sourcePageIds: string[];
+    }>`
+      WITH seed AS (
+        SELECT *
+        FROM unnest(
+          ${sql.val(seedIds)}::uuid[],
+          ${sql.val(seedWeights)}::double precision[]
+        ) AS s(knowledge_page_id, weight)
+      ),
+      readable_source AS (
+        SELECT unnest(${sql.val(readableSources)}::uuid[]) AS source_page_id
+      ),
+      link_edge AS (
+        SELECT
+          l.id::text AS id,
+          l.from_knowledge_page_id,
+          l.to_knowledge_page_id,
+          'link' AS type,
+          ${weightOf.link}::double precision AS type_weight,
+          ARRAY(
+            SELECT DISTINCT ls.source_page_id
+            FROM knowledge_link_sources AS ls
+            WHERE ls.workspace_id = l.workspace_id
+              AND ls.link_id = l.id
+            ORDER BY ls.source_page_id
+          ) AS source_page_ids
+        FROM knowledge_links AS l
+        INNER JOIN knowledge_pages AS from_page
+          ON from_page.id = l.from_knowledge_page_id
+        INNER JOIN knowledge_pages AS to_page
+          ON to_page.id = l.to_knowledge_page_id
+        WHERE l.workspace_id = ${input.workspaceId}
+          AND l.space_id IN (${sql.join(spaceIds)})
+          AND l.link_type != 'catalog_entry'
+          AND l.to_knowledge_page_id IS NOT NULL
+          AND l.is_dangling = false
+          AND l.stale_at IS NULL
+          AND from_page.stale_at IS NULL
+          AND to_page.stale_at IS NULL
+          AND from_page.space_id = l.space_id
+          AND to_page.space_id = l.space_id
+          AND (
+            l.from_knowledge_page_id IN (SELECT knowledge_page_id FROM seed)
+            OR l.to_knowledge_page_id IN (SELECT knowledge_page_id FROM seed)
+          )
+          AND EXISTS (
+            SELECT 1 FROM knowledge_link_sources AS ls
+            WHERE ls.workspace_id = l.workspace_id AND ls.link_id = l.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM knowledge_link_sources AS ls
+            WHERE ls.workspace_id = l.workspace_id
+              AND ls.link_id = l.id
+              AND ls.source_page_id NOT IN (
+                SELECT source_page_id FROM readable_source
+              )
+          )
+      ),
+      shared_source_pair AS (
+        SELECT
+          least(seed_source.knowledge_page_id, neighbor_source.knowledge_page_id)
+            AS from_knowledge_page_id,
+          greatest(seed_source.knowledge_page_id, neighbor_source.knowledge_page_id)
+            AS to_knowledge_page_id,
+          array_agg(DISTINCT seed_source.source_page_id
+            ORDER BY seed_source.source_page_id) AS source_page_ids,
+          bool_and(
+            seed_source.source_page_id IN (
+              SELECT source_page_id FROM readable_source
+            )
+          ) AS all_sources_readable
+        FROM knowledge_page_sources AS seed_source
+        INNER JOIN knowledge_page_sources AS neighbor_source
+          ON neighbor_source.workspace_id = seed_source.workspace_id
+          AND neighbor_source.source_page_id = seed_source.source_page_id
+          AND neighbor_source.knowledge_page_id != seed_source.knowledge_page_id
+        INNER JOIN knowledge_pages AS from_page
+          ON from_page.id = seed_source.knowledge_page_id
+        INNER JOIN knowledge_pages AS to_page
+          ON to_page.id = neighbor_source.knowledge_page_id
+        WHERE seed_source.workspace_id = ${input.workspaceId}
+          AND seed_source.knowledge_page_id IN (
+            SELECT knowledge_page_id FROM seed
+          )
+          AND from_page.stale_at IS NULL
+          AND to_page.stale_at IS NULL
+          AND from_page.space_id IN (${sql.join(spaceIds)})
+          AND to_page.space_id = from_page.space_id
+        GROUP BY 1, 2
+      ),
+      shared_source_edge AS (
+        SELECT
+          'derived-shared:' || from_knowledge_page_id || ':' || to_knowledge_page_id
+            AS id,
+          from_knowledge_page_id,
+          to_knowledge_page_id,
+          'shared-source' AS type,
+          ${weightOf['shared-source']}::double precision AS type_weight,
+          source_page_ids
+        FROM shared_source_pair
+        WHERE all_sources_readable
+          AND array_length(source_page_ids, 1) > 0
+      ),
+      candidate AS (
+        SELECT * FROM link_edge
+        UNION ALL
+        SELECT * FROM shared_source_edge
+      ),
+      weighted AS (
+        SELECT
+          c.*,
+          COALESCE((
+            SELECT max(s.weight) FROM seed AS s
+            WHERE s.knowledge_page_id = c.from_knowledge_page_id
+              OR s.knowledge_page_id = c.to_knowledge_page_id
+          ), 0) AS seed_weight
+        FROM candidate AS c
+      ),
+      ranked AS (
+        SELECT
+          w.*,
+          row_number() OVER (
+            PARTITION BY w.type
+            ORDER BY w.seed_weight DESC, w.type_weight DESC, w.id ASC
+          ) AS type_rank
+        FROM weighted AS w
       )
-      .slice(0, input.limit);
+      SELECT
+        id,
+        from_knowledge_page_id AS "fromKnowledgePageId",
+        to_knowledge_page_id AS "toKnowledgePageId",
+        type,
+        source_page_ids AS "sourcePageIds"
+      FROM ranked
+      WHERE type != 'shared-source' OR type_rank <= ${sharedSourceCap}
+      ORDER BY
+        (type = 'link' AND type_rank <= ${reservePerType}) DESC,
+        seed_weight DESC,
+        type_weight DESC,
+        id ASC
+      LIMIT ${input.limit}
+    `.execute(db);
+
+    return rows.rows.map((row) => ({
+      id: row.id,
+      fromKnowledgePageId: row.fromKnowledgePageId,
+      toKnowledgePageId: row.toKnowledgePageId,
+      type: row.type,
+      weight: KNOWLEDGE_GRAPH_EDGE_TYPE_WEIGHT[row.type],
+      sourcePageIds: row.sourcePageIds ?? [],
+    }));
   }
 
   async findPagesByIds(
@@ -1095,17 +1057,69 @@ export class KnowledgeCapsuleRepo {
       .filter(Boolean) as KnowledgePage[];
   }
 
+  async findSpacePageSourceIds(
+    input: { workspaceId: string; spaceId: string },
+    trx?: KyselyTransaction,
+  ): Promise<string[]> {
+    const rows = await dbOrTx(this.db, trx)
+      .selectFrom('knowledgePageSources as spaceSource')
+      .innerJoin(
+        'knowledgePages',
+        'knowledgePages.id',
+        'spaceSource.knowledgePageId',
+      )
+      .select('spaceSource.sourcePageId')
+      .distinct()
+      .where('spaceSource.workspaceId', '=', input.workspaceId)
+      .where('knowledgePages.spaceId', '=', input.spaceId)
+      .where('knowledgePages.staleAt', 'is', null)
+      .execute();
+
+    return rows.map((row) => row.sourcePageId);
+  }
+
   async findGraphCandidatesForSpace(
-    input: { workspaceId: string; spaceId: string; limit: number },
+    input: {
+      workspaceId: string;
+      spaceId: string;
+      limit: number;
+      readableSourcePageIds?: string[];
+    },
     trx?: KyselyTransaction,
   ): Promise<KnowledgeGraphCandidates> {
     const db = dbOrTx(this.db, trx);
-    const pages = await db
+    let pageQuery = db
       .selectFrom('knowledgePages')
       .selectAll()
       .where('workspaceId', '=', input.workspaceId)
       .where('spaceId', '=', input.spaceId)
       .where('staleAt', 'is', null)
+      .where((eb) =>
+        eb.or([
+          eb('pageType', 'is', null),
+          eb('pageType', '!=', 'original_source'),
+        ]),
+      );
+    if (input.readableSourcePageIds) {
+      const readable = input.readableSourcePageIds;
+      pageQuery = pageQuery.where((eb) =>
+        eb.not(
+          eb.exists(
+            eb
+              .selectFrom('knowledgePageSources as quotaSource')
+              .select(sql`1`.as('present'))
+              .whereRef('quotaSource.knowledgePageId', '=', 'knowledgePages.id')
+              .where('quotaSource.workspaceId', '=', input.workspaceId)
+              .where((inner) =>
+                readable.length === 0
+                  ? inner.val(true)
+                  : inner('quotaSource.sourcePageId', 'not in', readable),
+              ),
+          ),
+        ),
+      );
+    }
+    const pages = await pageQuery
       .orderBy('updatedAt', 'desc')
       .limit(input.limit)
       .execute();
@@ -1119,12 +1133,10 @@ export class KnowledgeCapsuleRepo {
         parentSectionSources: [],
         links: [],
         linkSources: [],
-        graphEdges: [],
-        graphEdgeSources: [],
       };
     }
 
-    const [pageSources, parentSections, links, graphEdges] = await Promise.all([
+    const [pageSources, parentSections, links] = await Promise.all([
       db
         .selectFrom('knowledgePageSources')
         .selectAll()
@@ -1152,46 +1164,28 @@ export class KnowledgeCapsuleRepo {
         .where('isDangling', '=', false)
         .where('staleAt', 'is', null)
         .execute(),
-      db
-        .selectFrom('knowledgeGraphEdges')
-        .selectAll()
-        .where('workspaceId', '=', input.workspaceId)
-        .where('spaceId', '=', input.spaceId)
-        .where('fromKnowledgePageId', 'in', pageIds)
-        .where('staleAt', 'is', null)
-        .execute(),
     ]);
 
     const parentSectionIds = parentSections.map((section) => section.id);
     const linkIds = links.map((link) => link.id);
-    const graphEdgeIds = graphEdges.map((edge) => edge.id);
-    const [parentSectionSources, linkSources, graphEdgeSources] =
-      await Promise.all([
-        parentSectionIds.length === 0
-          ? []
-          : db
-              .selectFrom('knowledgeParentSectionSources')
-              .selectAll()
-              .where('workspaceId', '=', input.workspaceId)
-              .where('parentSectionId', 'in', parentSectionIds)
-              .execute(),
-        linkIds.length === 0
-          ? []
-          : db
-              .selectFrom('knowledgeLinkSources')
-              .selectAll()
-              .where('workspaceId', '=', input.workspaceId)
-              .where('linkId', 'in', linkIds)
-              .execute(),
-        graphEdgeIds.length === 0
-          ? []
-          : db
-              .selectFrom('knowledgeGraphEdgeSources')
-              .selectAll()
-              .where('workspaceId', '=', input.workspaceId)
-              .where('graphEdgeId', 'in', graphEdgeIds)
-              .execute(),
-      ]);
+    const [parentSectionSources, linkSources] = await Promise.all([
+      parentSectionIds.length === 0
+        ? []
+        : db
+            .selectFrom('knowledgeParentSectionSources')
+            .selectAll()
+            .where('workspaceId', '=', input.workspaceId)
+            .where('parentSectionId', 'in', parentSectionIds)
+            .execute(),
+      linkIds.length === 0
+        ? []
+        : db
+            .selectFrom('knowledgeLinkSources')
+            .selectAll()
+            .where('workspaceId', '=', input.workspaceId)
+            .where('linkId', 'in', linkIds)
+            .execute(),
+    ]);
 
     return {
       pages,
@@ -1200,8 +1194,6 @@ export class KnowledgeCapsuleRepo {
       parentSectionSources,
       links,
       linkSources,
-      graphEdges,
-      graphEdgeSources,
     };
   }
 
@@ -1222,17 +1214,6 @@ export class KnowledgeCapsuleRepo {
           'in',
           input.knowledgePageIds,
         )
-        .execute(),
-      db
-        .selectFrom('knowledgeClaimSources')
-        .innerJoin(
-          'knowledgeClaims',
-          'knowledgeClaimSources.claimId',
-          'knowledgeClaims.id',
-        )
-        .select('knowledgeClaimSources.sourcePageId')
-        .where('knowledgeClaims.workspaceId', '=', input.workspaceId)
-        .where('knowledgeClaims.knowledgePageId', 'in', input.knowledgePageIds)
         .execute(),
       db
         .selectFrom('knowledgeChunkSources')
@@ -1260,21 +1241,6 @@ export class KnowledgeCapsuleRepo {
           input.knowledgePageIds,
         )
         .execute(),
-      db
-        .selectFrom('knowledgeGraphEdgeSources')
-        .innerJoin(
-          'knowledgeGraphEdges',
-          'knowledgeGraphEdgeSources.graphEdgeId',
-          'knowledgeGraphEdges.id',
-        )
-        .select('knowledgeGraphEdgeSources.sourcePageId')
-        .where('knowledgeGraphEdges.workspaceId', '=', input.workspaceId)
-        .where(
-          'knowledgeGraphEdges.fromKnowledgePageId',
-          'in',
-          input.knowledgePageIds,
-        )
-        .execute(),
     ]);
 
     return unique(
@@ -1282,18 +1248,74 @@ export class KnowledgeCapsuleRepo {
     );
   }
 
-  async findChunkSourcePageIds(
-    input: { workspaceId: string; chunkId: string },
-    trx?: KyselyTransaction,
-  ): Promise<string[]> {
-    const rows = await dbOrTx(this.db, trx)
-      .selectFrom('knowledgeChunkSources')
-      .select('knowledgeChunkSources.sourcePageId')
-      .where('knowledgeChunkSources.workspaceId', '=', input.workspaceId)
-      .where('knowledgeChunkSources.chunkId', '=', input.chunkId)
+  /**
+   * Stored vectors for chunk ids about to be republished. Chunk ids are derived
+   * from the exact embedding input, so a row with the same id carries a vector
+   * for the same input; callers still must match the embedding profile.
+   */
+  async findChunkEmbeddingsByIds(input: {
+    workspaceId: string;
+    chunkIds: string[];
+  }): Promise<
+    Array<{
+      id: string;
+      embedding: number[];
+      embeddingProfile: string;
+      embeddingModel: string | null;
+      embeddingDimensions: number;
+      embeddingTotalTokens: number | null;
+      embeddingDurationMs: number | null;
+    }>
+  > {
+    if (input.chunkIds.length === 0) return [];
+    const rows = await this.db
+      .selectFrom('knowledgeChunks')
+      .select([
+        'id',
+        'embedding',
+        'embeddingProfile',
+        'embeddingModel',
+        'embeddingDimensions',
+        'embeddingTotalTokens',
+        'embeddingDurationMs',
+      ])
+      .where('workspaceId', '=', input.workspaceId)
+      .where('id', 'in', input.chunkIds)
+      .where('embedding', 'is not', null)
+      .where('embeddingProfile', 'is not', null)
+      .where('embeddingDimensions', 'is not', null)
       .execute();
+    return rows.map((row) => ({
+      id: row.id,
+      embedding: vectorFromSql(row.embedding as string),
+      embeddingProfile: row.embeddingProfile as string,
+      embeddingModel: row.embeddingModel,
+      embeddingDimensions: row.embeddingDimensions as number,
+      embeddingTotalTokens: row.embeddingTotalTokens,
+      embeddingDurationMs: row.embeddingDurationMs,
+    }));
+  }
 
-    return unique(rows.map((row) => row.sourcePageId));
+  async findPageSourcePageIdsByPageIds(input: {
+    workspaceId: string;
+    knowledgePageIds: string[];
+  }): Promise<Map<string, string[]>> {
+    if (input.knowledgePageIds.length === 0) return new Map();
+    const rows = await this.db
+      .selectFrom('knowledgePageSources')
+      .select(['knowledgePageId', 'sourcePageId'])
+      .where('workspaceId', '=', input.workspaceId)
+      .where('knowledgePageId', 'in', input.knowledgePageIds)
+      .execute();
+    const grouped = groupBy(rows, (row) => row.knowledgePageId);
+    return new Map(
+      input.knowledgePageIds.map((knowledgePageId) => [
+        knowledgePageId,
+        unique(
+          (grouped.get(knowledgePageId) ?? []).map((row) => row.sourcePageId),
+        ),
+      ]),
+    );
   }
 
   async findChunkSourcePageIdsByChunkIds(
@@ -1418,55 +1440,26 @@ export class KnowledgeCapsuleRepo {
     if (input.sourcePageIds.length === 0) return;
 
     const db = dbOrTx(this.db, trx);
-    const [pageRows, claimRows, chunkRows, linkRows, graphEdgeRows] =
-      await Promise.all([
-        db
-          .selectFrom('knowledgePageSources')
-          .select('knowledgePageSources.knowledgePageId')
-          .where('knowledgePageSources.workspaceId', '=', input.workspaceId)
-          .where('knowledgePageSources.sourcePageId', 'in', input.sourcePageIds)
-          .execute(),
-        db
-          .selectFrom('knowledgeClaimSources')
-          .select('knowledgeClaimSources.claimId')
-          .where('knowledgeClaimSources.workspaceId', '=', input.workspaceId)
-          .where(
-            'knowledgeClaimSources.sourcePageId',
-            'in',
-            input.sourcePageIds,
-          )
-          .execute(),
-        db
-          .selectFrom('knowledgeChunkSources')
-          .select('knowledgeChunkSources.chunkId')
-          .where('knowledgeChunkSources.workspaceId', '=', input.workspaceId)
-          .where(
-            'knowledgeChunkSources.sourcePageId',
-            'in',
-            input.sourcePageIds,
-          )
-          .execute(),
-        db
-          .selectFrom('knowledgeLinkSources')
-          .select('knowledgeLinkSources.linkId')
-          .where('knowledgeLinkSources.workspaceId', '=', input.workspaceId)
-          .where('knowledgeLinkSources.sourcePageId', 'in', input.sourcePageIds)
-          .execute(),
-        db
-          .selectFrom('knowledgeGraphEdgeSources')
-          .select('knowledgeGraphEdgeSources.graphEdgeId')
-          .where(
-            'knowledgeGraphEdgeSources.workspaceId',
-            '=',
-            input.workspaceId,
-          )
-          .where(
-            'knowledgeGraphEdgeSources.sourcePageId',
-            'in',
-            input.sourcePageIds,
-          )
-          .execute(),
-      ]);
+    const [pageRows, chunkRows, linkRows] = await Promise.all([
+      db
+        .selectFrom('knowledgePageSources')
+        .select('knowledgePageSources.knowledgePageId')
+        .where('knowledgePageSources.workspaceId', '=', input.workspaceId)
+        .where('knowledgePageSources.sourcePageId', 'in', input.sourcePageIds)
+        .execute(),
+      db
+        .selectFrom('knowledgeChunkSources')
+        .select('knowledgeChunkSources.chunkId')
+        .where('knowledgeChunkSources.workspaceId', '=', input.workspaceId)
+        .where('knowledgeChunkSources.sourcePageId', 'in', input.sourcePageIds)
+        .execute(),
+      db
+        .selectFrom('knowledgeLinkSources')
+        .select('knowledgeLinkSources.linkId')
+        .where('knowledgeLinkSources.workspaceId', '=', input.workspaceId)
+        .where('knowledgeLinkSources.sourcePageId', 'in', input.sourcePageIds)
+        .execute(),
+    ]);
 
     await Promise.all([
       this.markStale(
@@ -1476,12 +1469,6 @@ export class KnowledgeCapsuleRepo {
             (row) => (row as OwnerRow<'knowledgePageId'>).knowledgePageId,
           ),
         ),
-        input.workspaceId,
-        trx,
-      ),
-      this.markStale(
-        'knowledgeClaims',
-        unique(claimRows.map((row) => (row as OwnerRow<'claimId'>).claimId)),
         input.workspaceId,
         trx,
       ),
@@ -1497,17 +1484,34 @@ export class KnowledgeCapsuleRepo {
         input.workspaceId,
         trx,
       ),
-      this.markStale(
-        'knowledgeGraphEdges',
-        unique(
-          graphEdgeRows.map(
-            (row) => (row as OwnerRow<'graphEdgeId'>).graphEdgeId,
-          ),
-        ),
-        input.workspaceId,
-        trx,
-      ),
     ]);
+  }
+
+  async findSourceArtifactScopes(input: {
+    workspaceId: string;
+    sourcePageIds: string[];
+  }): Promise<Array<{ sourcePageId: string; spaceId: string }>> {
+    if (input.sourcePageIds.length === 0) return [];
+    return this.db
+      .selectFrom('knowledgePages')
+      .innerJoin(
+        'knowledgePageSources',
+        'knowledgePageSources.knowledgePageId',
+        'knowledgePages.id',
+      )
+      .select(['knowledgePageSources.sourcePageId', 'knowledgePages.spaceId'])
+      .distinct()
+      .where('knowledgePages.workspaceId', '=', input.workspaceId)
+      .where('knowledgePageSources.workspaceId', '=', input.workspaceId)
+      .where('knowledgePageSources.sourcePageId', 'in', input.sourcePageIds)
+      .where('knowledgePages.pageType', 'in', [
+        'source_summary',
+        'original_source',
+      ])
+      .where('knowledgePages.staleAt', 'is', null)
+      .orderBy('knowledgePages.spaceId', 'asc')
+      .orderBy('knowledgePageSources.sourcePageId', 'asc')
+      .execute();
   }
 
   async markSourceArtifactsStaleBySourcePageIds(
@@ -1530,53 +1534,23 @@ export class KnowledgeCapsuleRepo {
       .$if(Boolean(input.spaceId), (query) =>
         query.where('knowledgePages.spaceId', '=', input.spaceId!),
       )
-      .where('knowledgePages.pageType', '=', 'source_summary')
+      .where('knowledgePages.pageType', 'in', [
+        'source_summary',
+        'original_source',
+      ])
       .where('knowledgePageSources.sourcePageId', 'in', input.sourcePageIds)
       .execute();
     const knowledgePageIds = pageRows.map((row) => row.id);
     if (knowledgePageIds.length === 0) return;
 
-    await Promise.all([
-      db
-        .updateTable('knowledgePages')
-        .set({ staleAt: new Date() })
-        .where('workspaceId', '=', input.workspaceId)
-        .where('id', 'in', knowledgePageIds)
-        .execute(),
-      db
-        .updateTable('knowledgeClaims')
-        .set({ staleAt: new Date() })
-        .where('workspaceId', '=', input.workspaceId)
-        .where('knowledgePageId', 'in', knowledgePageIds)
-        .execute(),
-      db
-        .updateTable('knowledgeChunks')
-        .set({ staleAt: new Date() })
-        .where('workspaceId', '=', input.workspaceId)
-        .where('knowledgePageId', 'in', knowledgePageIds)
-        .execute(),
-      db
-        .updateTable('knowledgeLinks')
-        .set({ staleAt: new Date() })
-        .where('workspaceId', '=', input.workspaceId)
-        .where('fromKnowledgePageId', 'in', knowledgePageIds)
-        .execute(),
-      db
-        .updateTable('knowledgeGraphEdges')
-        .set({ staleAt: new Date() })
-        .where('workspaceId', '=', input.workspaceId)
-        .where('fromKnowledgePageId', 'in', knowledgePageIds)
-        .execute(),
-    ]);
+    await this.markArtifactsStaleByIds(
+      { workspaceId: input.workspaceId, artifactIds: knowledgePageIds },
+      trx,
+    );
   }
 
   private async markStale(
-    table:
-      | 'knowledgePages'
-      | 'knowledgeClaims'
-      | 'knowledgeChunks'
-      | 'knowledgeLinks'
-      | 'knowledgeGraphEdges',
+    table: 'knowledgePages' | 'knowledgeChunks' | 'knowledgeLinks',
     ids: string[],
     workspaceId: string,
     trx?: KyselyTransaction,
@@ -1739,8 +1713,18 @@ export class KnowledgeCapsuleRepo {
     const sourcesByChunkId = new Map(
       sourceRows.map((row) => [row.chunkId, row.sourcePageIds]),
     );
+    const expandableParentIds = await this.findExpandableParentIds(
+      {
+        workspaceId: input.workspaceId,
+        chunks,
+        parentSections,
+      },
+      trx,
+    );
     const parentById = new Map(
-      parentSections.map((parent) => [parent.id, parent]),
+      parentSections
+        .filter((parent) => expandableParentIds.has(parent.id))
+        .map((parent) => [parent.id, parent]),
     );
 
     return rows.flatMap((row) => {
@@ -1752,9 +1736,11 @@ export class KnowledgeCapsuleRepo {
         return [];
       }
 
-      const parentSection = chunk.parentSectionId
-        ? parentById.get(chunk.parentSectionId)
-        : undefined;
+      const parentSection =
+        chunk.parentSectionId &&
+        expandableParentIds.has(`${chunk.id}:${chunk.parentSectionId}`)
+          ? parentById.get(chunk.parentSectionId)
+          : undefined;
       return [
         {
           chunk,
@@ -1769,16 +1755,96 @@ export class KnowledgeCapsuleRepo {
     });
   }
 
+  /**
+   * Parent expansion replaces a child's text with its parent's text, so the
+   * parent must not carry any lineage the child does not. A parent is
+   * expandable for a child only when it belongs to the same knowledge page and
+   * every (source, version, content hash) of the parent also backs the child.
+   * Since the child's sources are authorized before it is returned, this also
+   * means every parent source is authorized. Missing lineage on either side is
+   * treated as not expandable, and the authorized child is returned as is.
+   *
+   * Returns parent ids that are expandable for at least one child, plus
+   * `${chunkId}:${parentId}` pairs for the exact child/parent decision.
+   */
+  private async findExpandableParentIds(
+    input: {
+      workspaceId: string;
+      chunks: KnowledgeChunk[];
+      parentSections: KnowledgeParentSection[];
+    },
+    trx?: KyselyTransaction,
+  ): Promise<Set<string>> {
+    const expandable = new Set<string>();
+    if (input.parentSections.length === 0) return expandable;
+    const linked = input.chunks.filter((chunk) => chunk.parentSectionId);
+    if (linked.length === 0) return expandable;
+
+    const db = dbOrTx(this.db, trx);
+    const [chunkSources, parentSources] = await Promise.all([
+      db
+        .selectFrom('knowledgeChunkSources')
+        .select(['chunkId', 'sourcePageId', 'sourceVersion', 'contentHash'])
+        .where('workspaceId', '=', input.workspaceId)
+        .where(
+          'chunkId',
+          'in',
+          linked.map((chunk) => chunk.id),
+        )
+        .execute(),
+      db
+        .selectFrom('knowledgeParentSectionSources')
+        .select([
+          'parentSectionId',
+          'sourcePageId',
+          'sourceVersion',
+          'contentHash',
+        ])
+        .where('workspaceId', '=', input.workspaceId)
+        .where(
+          'parentSectionId',
+          'in',
+          input.parentSections.map((parent) => parent.id),
+        )
+        .execute(),
+    ]);
+    const lineageKey = (row: {
+      sourcePageId: string;
+      sourceVersion: string;
+      contentHash: string;
+    }) => `${row.sourcePageId}@${row.sourceVersion}#${row.contentHash}`;
+    const chunkLineage = groupBy(chunkSources, (row) => row.chunkId);
+    const parentLineage = groupBy(parentSources, (row) => row.parentSectionId);
+    const parentById = new Map(
+      input.parentSections.map((parent) => [parent.id, parent]),
+    );
+
+    for (const chunk of linked) {
+      const parent = parentById.get(chunk.parentSectionId as string);
+      if (!parent || parent.knowledgePageId !== chunk.knowledgePageId) continue;
+      const childKeys = new Set(
+        (chunkLineage.get(chunk.id) ?? []).map(lineageKey),
+      );
+      const parentKeys = (parentLineage.get(parent.id) ?? []).map(lineageKey);
+      if (
+        childKeys.size === 0 ||
+        parentKeys.length === 0 ||
+        !parentKeys.every((key) => childKeys.has(key))
+      ) {
+        continue;
+      }
+      expandable.add(parent.id);
+      expandable.add(`${chunk.id}:${parent.id}`);
+    }
+    return expandable;
+  }
+
   private async deleteChildArtifacts(
     knowledgePageId: string,
     trx?: KyselyTransaction,
   ): Promise<void> {
     const db = dbOrTx(this.db, trx);
 
-    await db
-      .deleteFrom('knowledgeGraphEdges')
-      .where('fromKnowledgePageId', '=', knowledgePageId)
-      .execute();
     await db
       .deleteFrom('knowledgeLinks')
       .where('fromKnowledgePageId', '=', knowledgePageId)
@@ -1789,10 +1855,6 @@ export class KnowledgeCapsuleRepo {
       .execute();
     await db
       .deleteFrom('knowledgeParentSections')
-      .where('knowledgePageId', '=', knowledgePageId)
-      .execute();
-    await db
-      .deleteFrom('knowledgeClaims')
       .where('knowledgePageId', '=', knowledgePageId)
       .execute();
     await db
@@ -1826,6 +1888,20 @@ function normalizeCatalogSignal(value: string): string {
 function splitPairKey(key: string): [string, string] {
   const separator = key.indexOf('\u001f');
   return [key.slice(0, separator), key.slice(separator + 1)];
+}
+
+// Lexical recall needs every rare term of a 1–2 term query and 75% (floored)
+// of a longer one, roughly the old AND semantics but tolerant of extra words.
+export const LEXICAL_MINIMUM_SHOULD_MATCH_RATIO = 0.75;
+// A term in more than 5% of the scope's chunks (and more than 20 chunks) is a
+// common term: it only affects ranking and never qualifies a chunk alone.
+export const LEXICAL_COMMON_TERM_RATIO = 0.05;
+export const LEXICAL_COMMON_TERM_MIN_DOCUMENTS = 20;
+
+export function minimumShouldMatch(termCount: number): number {
+  return termCount <= 2
+    ? termCount
+    : Math.floor(termCount * LEXICAL_MINIMUM_SHOULD_MATCH_RATIO);
 }
 
 function hasCandidateScope(input: AuthorizedCandidateInput): boolean {

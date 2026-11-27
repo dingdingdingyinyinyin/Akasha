@@ -38,6 +38,56 @@ describe('SpaceController', () => {
   });
 });
 
+describe('SpaceController knowledge publish mode', () => {
+  function createController() {
+    const spaceService = { updateSpace: jest.fn().mockResolvedValue({}) };
+    const ability = { cannot: jest.fn().mockReturnValue(true) };
+    const spaceAbility = {
+      createForUser: jest.fn().mockResolvedValue(ability),
+    };
+    const controller = Object.create(SpaceController.prototype) as any;
+    controller.spaceService = spaceService;
+    controller.spaceAbility = spaceAbility;
+    return { controller, spaceService, spaceAbility };
+  }
+  const workspace = { id: 'workspace-1' } as any;
+
+  it('lets a workspace admin change it without space settings permission', async () => {
+    const { controller, spaceService } = createController();
+    const dto = { spaceId: 'space-1', knowledgeIndexMode: 'original' };
+
+    await controller.updateSpace(dto, { role: UserRole.ADMIN }, workspace);
+
+    expect(spaceService.updateSpace).toHaveBeenCalledWith(dto, 'workspace-1');
+  });
+
+  it('rejects members, even space admins', async () => {
+    const { controller, spaceService } = createController();
+
+    await expect(
+      controller.updateSpace(
+        { spaceId: 'space-1', knowledgeIndexMode: 'original' },
+        { role: UserRole.MEMBER },
+        workspace,
+      ),
+    ).rejects.toThrow('Forbidden');
+    expect(spaceService.updateSpace).not.toHaveBeenCalled();
+  });
+
+  it('still requires space settings permission for other fields', async () => {
+    const { controller, spaceService } = createController();
+
+    await expect(
+      controller.updateSpace(
+        { spaceId: 'space-1', knowledgeIndexMode: 'original', name: 'New' },
+        { role: UserRole.ADMIN },
+        workspace,
+      ),
+    ).rejects.toThrow('Forbidden');
+    expect(spaceService.updateSpace).not.toHaveBeenCalled();
+  });
+});
+
 describe('SpaceController effective space access', () => {
   const createSubject = () => {
     const spaces = [{ id: 'space-1' }, { id: 'space-2' }];
@@ -47,6 +97,7 @@ describe('SpaceController effective space access', () => {
       hasPrevPage: false,
       nextCursor: 'next-page',
       prevCursor: null,
+      total: 2,
     };
     const spaceService = {
       getWorkspaceSpaces: jest.fn().mockResolvedValue({ items: spaces, meta }),
@@ -129,6 +180,7 @@ describe('SpaceController effective space access', () => {
       expect(spaceService.getWorkspaceSpaces).toHaveBeenCalledWith(
         workspace.id,
         options,
+        undefined,
       );
       expect(spaceMemberService.getUserSpaces).not.toHaveBeenCalled();
       expect(spaceMemberRepo.getUserRolesForSpaces).not.toHaveBeenCalled();
@@ -149,6 +201,7 @@ describe('SpaceController effective space access', () => {
       expect(spaceService.getWorkspaceSpaces).toHaveBeenCalledWith(
         workspace.id,
         options,
+        undefined,
       );
     },
   );
@@ -162,7 +215,7 @@ describe('SpaceController effective space access', () => {
         user(UserRole.ADMIN),
         workspace,
       );
-      expect(result).toEqual(emptyCursorPaginationResult(20));
+      expect(result).toEqual(emptyCursorPaginationResult(20, 0));
       expect(spaceService.getWorkspaceSpaces).not.toHaveBeenCalled();
       expect(spaceMemberService.getUserSpaces).not.toHaveBeenCalled();
     },
@@ -186,6 +239,7 @@ describe('SpaceController effective space access', () => {
     expect(spaceMemberService.getUserSpaces).toHaveBeenCalledWith(
       'user-1',
       options,
+      undefined,
     );
   });
 
@@ -207,7 +261,18 @@ describe('SpaceController effective space access', () => {
   );
 
   it('preserves bound-space limits for agent requests', async () => {
-    const { controller } = createSubject();
+    const { controller, spaceService } = createSubject();
+    spaceService.getWorkspaceSpaces.mockResolvedValue({
+      items: [{ id: 'space-2' }],
+      meta: {
+        limit: 20,
+        hasNextPage: false,
+        hasPrevPage: false,
+        nextCursor: null,
+        prevCursor: null,
+        total: 1,
+      },
+    });
     const result = await controller.getWorkspaceSpaces(
       pagination(),
       user(UserRole.ADMIN),
@@ -215,5 +280,11 @@ describe('SpaceController effective space access', () => {
       {} as any,
     );
     expect(result.items.map((space) => space.id)).toEqual(['space-2']);
+    expect(result.meta.total).toBe(1);
+    expect(spaceService.getWorkspaceSpaces).toHaveBeenCalledWith(
+      workspace.id,
+      pagination(),
+      ['space-2'],
+    );
   });
 });

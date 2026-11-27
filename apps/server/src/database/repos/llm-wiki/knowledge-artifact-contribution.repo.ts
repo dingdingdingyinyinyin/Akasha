@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectKysely } from 'nestjs-kysely';
+import { sql } from 'kysely';
 import { JsonValue } from '@akasha/db/types/db';
 import {
   KnowledgeArtifactContribution,
@@ -68,19 +69,34 @@ export class KnowledgeArtifactContributionRepo {
       .execute();
   }
 
-  async findSpaceSourcePageIds(input: {
+  /**
+   * Title each source gave its own contribution to an artifact. Used when a
+   * reader cannot see every source of the merged artifact and must not see its
+   * merged title. Reads only the title field, not the whole payload.
+   */
+  async findContributionTitles(input: {
     workspaceId: string;
-    spaceId: string;
-  }): Promise<string[]> {
+    pairs: Array<{ artifactId: string; sourcePageId: string }>;
+  }): Promise<
+    Array<{ artifactId: string; sourcePageId: string; title: string | null }>
+  > {
+    if (input.pairs.length === 0) return [];
     const rows = await this.db
       .selectFrom('knowledgeArtifactContributions')
-      .select('sourcePageId')
-      .distinct()
+      .select([
+        'artifactId',
+        'sourcePageId',
+        sql<string | null>`artifact ->> 'title'`.as('title'),
+      ])
       .where('workspaceId', '=', input.workspaceId)
-      .where('spaceId', '=', input.spaceId)
-      .orderBy('sourcePageId', 'asc')
+      .where('artifactId', 'in', [
+        ...new Set(input.pairs.map((pair) => pair.artifactId)),
+      ])
+      .where('sourcePageId', 'in', [
+        ...new Set(input.pairs.map((pair) => pair.sourcePageId)),
+      ])
       .execute();
-    return rows.map((row) => row.sourcePageId);
+    return rows;
   }
 
   async replaceSourceContributions(
@@ -112,75 +128,5 @@ export class KnowledgeArtifactContributionRepo {
         })),
       )
       .execute();
-  }
-
-  async findRemainingSourcePageIdsForRemovedSources(input: {
-    workspaceId: string;
-    spaceId: string;
-    removedSourcePageIds: string[];
-  }): Promise<string[]> {
-    if (input.removedSourcePageIds.length === 0) return [];
-    const rows = await this.db
-      .selectFrom('knowledgeArtifactContributions as removed')
-      .innerJoin('knowledgeArtifactContributions as remaining', (join) =>
-        join
-          .onRef('remaining.workspaceId', '=', 'removed.workspaceId')
-          .onRef('remaining.spaceId', '=', 'removed.spaceId')
-          .onRef('remaining.artifactId', '=', 'removed.artifactId'),
-      )
-      .select('remaining.sourcePageId')
-      .distinct()
-      .where('removed.workspaceId', '=', input.workspaceId)
-      .where('removed.spaceId', '=', input.spaceId)
-      .where('removed.sourcePageId', 'in', input.removedSourcePageIds)
-      .where('remaining.sourcePageId', 'not in', input.removedSourcePageIds)
-      .execute();
-    return rows.map((row) => row.sourcePageId);
-  }
-
-  async deleteSpaceSourceContributions(
-    input: {
-      workspaceId: string;
-      spaceId: string;
-      sourcePageIds: string[];
-    },
-    trx: KyselyTransaction,
-  ): Promise<{ orphanedArtifactIds: string[] }> {
-    if (input.sourcePageIds.length === 0) {
-      return { orphanedArtifactIds: [] };
-    }
-    const db = dbOrTx(this.db, trx);
-    const affected = await db
-      .selectFrom('knowledgeArtifactContributions')
-      .select('artifactId')
-      .distinct()
-      .where('workspaceId', '=', input.workspaceId)
-      .where('spaceId', '=', input.spaceId)
-      .where('sourcePageId', 'in', input.sourcePageIds)
-      .execute();
-    const affectedArtifactIds = affected.map((row) => row.artifactId);
-    await db
-      .deleteFrom('knowledgeArtifactContributions')
-      .where('workspaceId', '=', input.workspaceId)
-      .where('spaceId', '=', input.spaceId)
-      .where('sourcePageId', 'in', input.sourcePageIds)
-      .execute();
-    if (affectedArtifactIds.length === 0) {
-      return { orphanedArtifactIds: [] };
-    }
-    const remaining = await db
-      .selectFrom('knowledgeArtifactContributions')
-      .select('artifactId')
-      .distinct()
-      .where('workspaceId', '=', input.workspaceId)
-      .where('spaceId', '=', input.spaceId)
-      .where('artifactId', 'in', affectedArtifactIds)
-      .execute();
-    const remainingIds = new Set(remaining.map((row) => row.artifactId));
-    return {
-      orphanedArtifactIds: affectedArtifactIds.filter(
-        (artifactId) => !remainingIds.has(artifactId),
-      ),
-    };
   }
 }

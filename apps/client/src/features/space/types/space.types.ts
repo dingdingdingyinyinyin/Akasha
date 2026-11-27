@@ -4,6 +4,14 @@ import {
   SpaceCaslSubject,
 } from "@/features/space/permissions/permissions.type.ts";
 import { ExportFormat } from "@/features/page/types/page.types.ts";
+import type { KnowledgeSpaceIndexMode } from "@/features/page/services/page-service.ts";
+import { QueryParams } from "@/lib/types.ts";
+
+export type SpaceType = "public" | "personal";
+
+export interface SpaceQueryParams extends QueryParams {
+  type?: SpaceType;
+}
 
 export interface ISpaceSharingSettings {
   disabled?: boolean;
@@ -13,9 +21,14 @@ export interface ISpaceCommentsSettings {
   allowViewerComments?: boolean;
 }
 
+export interface ISpaceKnowledgeSettings {
+  indexMode?: KnowledgeSpaceIndexMode;
+}
+
 export interface ISpaceSettings {
   sharing?: ISpaceSharingSettings;
   comments?: ISpaceCommentsSettings;
+  knowledge?: ISpaceKnowledgeSettings;
 }
 
 export interface ISpace {
@@ -36,6 +49,7 @@ export interface ISpace {
   // for updates
   disablePublicSharing?: boolean;
   allowViewerComments?: boolean;
+  knowledgeIndexMode?: KnowledgeSpaceIndexMode;
 }
 
 interface IMembership {

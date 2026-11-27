@@ -9,6 +9,8 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
+  Min,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
 import { normalizeLabelName } from '../../label/utils';
@@ -65,10 +67,13 @@ export class SearchDTO {
 
   @IsOptional()
   @IsNumber()
+  @Min(1)
+  @Max(500)
   limit?: number;
 
   @IsOptional()
   @IsNumber()
+  @Min(0)
   offset?: number;
 }
 
@@ -109,4 +114,12 @@ export class SearchSuggestionDTO {
   @IsOptional()
   @IsNumber()
   limit?: number;
+}
+
+/** Pages referenced by a database's document columns, looked up for the current user. */
+export class ResolvePagesDTO {
+  @IsArray()
+  @ArrayMaxSize(200)
+  @IsUUID('all', { each: true })
+  pageIds: string[];
 }

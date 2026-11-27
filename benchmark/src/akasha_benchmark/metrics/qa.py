@@ -9,9 +9,24 @@ _ARTICLES = re.compile(r"\b(a|an|the)\b", re.UNICODE)
 _WHITESPACE = re.compile(r"\s+")
 _PUNCT_TABLE = str.maketrans("", "", string.punctuation)
 
+GENERAL_DISCLAIMERS = (
+    "> 以下回答基于通用模型知识，未引用企业知识库。",
+    (
+        "> This answer uses general model knowledge and does not cite the "
+        "workspace knowledge base."
+    ),
+)
+
+
+def strip_general_disclaimer(text: str) -> str:
+    stripped = text.lstrip()
+    for disclaimer in GENERAL_DISCLAIMERS:
+        if stripped.startswith(disclaimer):
+            return stripped[len(disclaimer) :].lstrip()
+    return text
+
 
 def normalize_answer(text: str) -> str:
-
     lowered = text.lower()
     without_punct = lowered.translate(_PUNCT_TABLE)
     without_articles = _ARTICLES.sub(" ", without_punct)
@@ -23,12 +38,10 @@ def tokenize(text: str) -> list[str]:
 
 
 def exact_match(prediction: str, reference: str) -> float:
-
     return float(normalize_answer(prediction) == normalize_answer(reference))
 
 
 def token_f1(prediction: str, reference: str) -> float:
-
     pred_tokens = tokenize(prediction)
     ref_tokens = tokenize(reference)
 
@@ -45,10 +58,9 @@ def token_f1(prediction: str, reference: str) -> float:
 
 
 def score_answer(prediction: str, references: Sequence[str]) -> dict[str, float]:
-
     if not references:
         raise ValueError("score_answer requires at least one reference")
-    prediction = prediction or ""
+    prediction = strip_general_disclaimer(prediction or "")
     return {
         "em": max(exact_match(prediction, r) for r in references),
         "f1": max(token_f1(prediction, r) for r in references),
@@ -56,7 +68,6 @@ def score_answer(prediction: str, references: Sequence[str]) -> dict[str, float]
 
 
 def answer_mode_distribution(modes: Sequence[str | None]) -> dict[str, float]:
-
     total = len(modes)
     if not total:
         return {}

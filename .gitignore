@@ -43,8 +43,9 @@ lerna-debug.log*
 .nx/cache
 
 # Internal design docs (may contain env-specific credentials or internal system details)
-docs/plans/
+docs
 
 # CodeGraph (local index, per-machine)
 .codegraph/
 .vscode/
+.workbuddy
